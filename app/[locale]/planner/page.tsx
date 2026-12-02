@@ -886,6 +886,13 @@ const isUserWorkingOnDay = (user: any, date: string, shiftTime?: string, shiftEn
   const isShownOOF = (event: OutlookEvent): boolean =>
     !isOwnPlanningEvent(event) && (isTrueOOF(event) || event.showAs === 'oof');
 
+  const hhmm = (d: Date) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  // "15:30-17:30, 09:00-11:00". An all-day end is the next midnight, exclusive.
+  const oofTimes = (events: OutlookEvent[]) => events.map(e => {
+    const end = e.isAllDay ? new Date(new Date(e.end.dateTime).getTime() - 1000) : new Date(e.end.dateTime);
+    return `${hhmm(new Date(e.start.dateTime))}-${hhmm(end)}`;
+  }).join(', ');
+
   const isTrueOOFForPikett = (event: OutlookEvent): boolean => {
     if (isOwnPlanningEvent(event)) return false;
     const subject = (event.subject || '').toLowerCase();
@@ -1338,21 +1345,21 @@ const processShiftAssignments = async () => {
       ]);
       const pastShifts: any[] = pastShiftsResp.ok ? await pastShiftsResp.json() : [];
       const pastPiketts: any[] = pastPikettsResp.ok ? await pastPikettsResp.json() : [];
-      // Other drafts count as taken: someone already planned on SEC in a draft
-      // must not be booked on DEV the same day. They weigh on load, the weekly
-      // cap, the same-day block and pikett weeks, but never reserve a slot or
-      // show up in this preview. The open draft is skipped, being this plan.
+      // Other drafts count as taken inside the planned range only: someone
+      // planned on SEC in a draft must not be booked on DEV the same day. They
+      // never reserve a slot or show up in this preview. Before and after the
+      // range only what was sent counts — a draft may be a forgotten version
+      // of a plan already sent. The open draft is skipped, being this plan.
       try {
         const draftsResp = await authFetch('/api/planning-drafts?withRows=1');
         const drafts: any[] = draftsResp.ok ? await draftsResp.json() : [];
         for (const d of drafts) {
           if (currentDraft && d.id === currentDraft.id) continue;
           for (const r of (Array.isArray(d.rows) ? d.rows : [])) {
-            if (r.db || r.e) continue;
+            if (r.db || r.e || r.d < startDate || r.d > endDate) continue;
             // The same slot planned again is another version of this run, not
             // a commitment elsewhere: this generation replaces it.
-            const regenerated = r.d >= startDate && r.d <= endDate &&
-              (r.p ? selectedPiketts : selectedShifts).includes(r.s);
+            const regenerated = (r.p ? selectedPiketts : selectedShifts).includes(r.s);
             if (regenerated) continue;
             for (const uid of (r.u || [])) {
               const row = { userId: uid, date: r.d, status: 'PENDING', _fromDraft: true, _draftName: d.name };
@@ -3742,13 +3749,7 @@ useEffect(() => {
                                           // A partial absence is shown whatever group the person lands in:
                                           // next to the name when free, among the reasons otherwise.
                                           if (!hasFullOOF && partialOOFEvents && partialOOFEvents.length > 0) {
-                                            const hm = (d: Date) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-                                            const when = partialOOFEvents.map(e => {
-                                              const st = new Date(e.start.dateTime);
-                                              const en = e.isAllDay ? new Date(new Date(e.end.dateTime).getTime() - 1000) : new Date(e.end.dateTime);
-                                              return `${hm(st)}-${hm(en)}`;
-                                            }).join(', ');
-                                            addReason(user.id, `${t('reasonOutOfOffice')} ${when}`);
+                                            addReason(user.id, `${t('reasonOutOfOffice')} ${oofTimes(partialOOFEvents)}`);
                                           }
 
                                           // 3. Check if not working this day
@@ -3982,19 +3983,8 @@ useEffect(() => {
                                               : <p className="px-2 text-xs text-slate-400 mb-1">{t('noUsersAvailable')}</p>}
                                             {/* Available users */}
                                             {available.map(({ user, partialOOF, refusedShiftNames }: any) => {
-                                              const fmtHM = (d: Date) =>
-                                                `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-                                              const partialEvents = (partialOOF || []) as OutlookEvent[];
-                                              const partialOOFOnly = partialEvents.filter(e => isShownOOF(e));
-                                              const oofText = partialOOFOnly.length > 0
-                                                ? partialOOFOnly.map(e => {
-                                                    const s = new Date(e.start.dateTime);
-                                                    const en = e.isAllDay
-                                                      ? new Date(new Date(e.end.dateTime).getTime() - 1000)
-                                                      : new Date(e.end.dateTime);
-                                                    return `${fmtHM(s)}-${fmtHM(en)}`;
-                                                  }).join(', ')
-                                                : null;
+                                              const partialOOFOnly = ((partialOOF || []) as OutlookEvent[]).filter(e => isShownOOF(e));
+                                              const oofText = partialOOFOnly.length > 0 ? oofTimes(partialOOFOnly) : null;
                                               return (
                                                 <SelectItem key={user.id} value={user.id} className="min-w-max">
                                                   <div className="flex items-center justify-between gap-3 w-full min-w-[280px]">
@@ -5339,9 +5329,7 @@ useEffect(() => {
                             new Date(a.start.dateTime).getTime() - new Date(b.start.dateTime).getTime()
                           );
 
-                          // Helper: format HH:MM
-                          const fmtTime = (d: Date): string =>
-                            `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+                          const fmtTime = hhmm;
                           const fmtDate = (d: Date): string => d.toLocaleDateString(locale, dateFormat);
                           const fmtDateShort = (d: Date): string =>
                             d.toLocaleDateString(locale, { day: 'numeric', month: 'short' });
@@ -5732,12 +5720,7 @@ useEffect(() => {
                                               const av = isUserAvailable(holder, assignment.date, outOfOfficeEvents, assignment.shift, assignment.isPikett);
                                               const evs = [...av.conflictEvents, ...av.shortEvents];
                                               if (evs.length === 0) return null;
-                                              const hm = (d: Date) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-                                              const text = evs.map(e => {
-                                                const st = new Date(e.start.dateTime);
-                                                const en = e.isAllDay ? new Date(new Date(e.end.dateTime).getTime() - 1000) : new Date(e.end.dateTime);
-                                                return `${hm(st)}-${hm(en)}`;
-                                              }).join(', ');
+                                              const text = oofTimes(evs);
                                               return (
                                                 <Badge className="text-xs mt-2 ml-1.5 bg-yellow-50 text-yellow-800 border border-yellow-300 inline-flex items-center gap-1">
                                                   <AlertCircle className="w-3 h-3 flex-shrink-0" />

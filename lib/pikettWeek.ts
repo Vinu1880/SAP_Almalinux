@@ -17,6 +17,12 @@ export const mondayOf = (day: string): string => {
   return addDays(day, -((d.getUTCDay() + 6) % 7));
 };
 
+/** "mer. 16/12", or "16/12" without the weekday. */
+export const dayLabel = (day: string, locale: string, weekday = true): string =>
+  new Date(`${day}T12:00:00Z`).toLocaleDateString(locale, weekday
+    ? { weekday: 'short', day: '2-digit', month: '2-digit' }
+    : { day: '2-digit', month: '2-digit' });
+
 export const daysFrom = (first: string, last: string): string[] => {
   const out: string[] = [];
   for (let d = first; d <= last; d = addDays(d, 1)) out.push(d);

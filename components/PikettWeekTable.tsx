@@ -4,7 +4,7 @@ import React from 'react';
 import { ChevronRight, Send, Trash2, XCircle, Users } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { LIVE_STATUSES, dayOf, daysFrom, splitByDay, virtualPikettRow } from '@/lib/pikettWeek';
+import { LIVE_STATUSES, dayLabel, dayOf, daysFrom, splitByDay, virtualPikettRow } from '@/lib/pikettWeek';
 
 export interface PikettWeekGroup {
   key: string;
@@ -52,11 +52,7 @@ export function PikettWeekTable({
   groups, selected, expanded, onToggleRow, onToggleRows, onToggleExpanded,
   onReassign, onCancelRows, onDeleteRows, onDeleteRow, renderStatus, ccLabel, locale, onSort, sortIcon, labels,
 }: PikettWeekTableProps) {
-  const fmt = (d: string, withWeekday = false) =>
-    new Date(`${d}T12:00:00Z`).toLocaleDateString(locale, {
-      ...(withWeekday ? { weekday: 'short' as const } : {}),
-      day: '2-digit', month: '2-digit',
-    });
+  const fmt = (d: string, withWeekday = false) => dayLabel(d, locale, withWeekday);
 
   const sortable = (field: 'date' | 'sent', label: string) => (
     <th

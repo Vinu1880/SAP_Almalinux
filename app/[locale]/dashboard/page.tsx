@@ -8,7 +8,7 @@ import { useTranslations, useLocale } from 'next-intl';
 import { CcSelector } from '@/components/CcSelector';
 import { DateField } from '@/components/DateField';
 import { PikettWeekTable, PikettWeekGroup } from '@/components/PikettWeekTable';
-import { LIVE_STATUSES, addDays, dayOf, mondayOf, splitByDay, virtualPikettRow } from '@/lib/pikettWeek';
+import { LIVE_STATUSES, addDays, dayLabel as formatDay, dayOf, mondayOf, splitByDay, virtualPikettRow } from '@/lib/pikettWeek';
 import { subjectWithCc, ccAttendees, resolveCc, joinNames } from '@/lib/ccInvite';
 import {
   CheckCircle, XCircle, Clock3, TrendingUp, Users, Calendar, Filter,
@@ -197,6 +197,8 @@ const DashboardPage = () => {
     `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` +
     `T${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:00`;
 
+  const dayLabel = (day: string, weekday = true) => formatDay(day, locale, weekday);
+
   // Consecutive days grouped into runs: one pikett invitation per run.
   const contiguousRanges = (days: string[]): string[][] => {
     const ranges: string[][] = [];
@@ -306,9 +308,6 @@ const DashboardPage = () => {
     }
     return ok;
   };
-
-  const detachPikettDay = (row: any, eventId: string, graphToken: string) =>
-    detachPikettDays([{ ...row, outlookEventId: eventId }], graphToken);
 
   const statusDotColor = (status: string) => {
     switch (status) {
@@ -714,8 +713,6 @@ const DashboardPage = () => {
 
         // The worst day decides; the days are named when several are at stake.
         const rank = { refused: 4, assigned: 3, unavailable: 2, partial: 1, available: 0 } as const;
-        const dayLabel = (d: string) =>
-          new Date(`${d}T12:00:00Z`).toLocaleDateString(locale, { day: '2-digit', month: '2-digit' });
         const available: any[] = [];
         const alreadyAssigned: any[] = [];
         const refused: any[] = [];
@@ -728,7 +725,7 @@ const DashboardPage = () => {
           for (const [d, verdicts] of perDate) {
             const v = verdicts.get(user.id) || { kind: 'available' as const };
             if (v.kind !== 'available') {
-              badDays.push(dayLabel(d));
+              badDays.push(dayLabel(d, false));
               if (v.reason) reasons.add(v.reason);
             }
             if (rank[v.kind] > rank[worst.kind]) worst = v;
@@ -1270,22 +1267,15 @@ const DashboardPage = () => {
       if (!newUser) throw new Error(t('userNotFound'));
       const resendCcPeople = resolveCc(resendCc, users || []);
 
-      const shiftOrPikett = mode === 'shifts' ? resendingAssignment.shift : resendingAssignment.pikett;
+      const shift = resendingAssignment.shift;
       const date = new Date(resendingAssignment.date);
-      const itemName = shiftOrPikett.name;
+      const itemName = shift.name;
 
       // A split segment keeps its own window: resending it must not hand the
       // replacement the whole shift.
       const seg = resendingAssignment as any;
-      // A pikett day runs from its start hour to the same hour next day, not
-      // midnight to midnight — otherwise whoever takes over gets the wrong window.
-      const pikettHour = (shiftOrPikett.startHour || '08:00').slice(0, 5);
-      const startTime = mode === 'shifts'
-        ? (seg.segmentStart || shiftOrPikett.startTime || '00:00')
-        : pikettHour;
-      const endTime = mode === 'shifts'
-        ? (seg.segmentEnd || shiftOrPikett.endTime || '23:59')
-        : pikettHour;
+      const startTime = seg.segmentStart || shift.startTime || '00:00';
+      const endTime = seg.segmentEnd || shift.endTime || '23:59';
 
       const [startHour, startMinute] = startTime.split(':');
       const [endHour, endMinute] = endTime.split(':');
@@ -1300,7 +1290,7 @@ const DashboardPage = () => {
         endDateTime.setDate(endDateTime.getDate() + 1);
       }
 
-      const mailbox = shiftOrPikett.senderMailbox || 'me';
+      const mailbox = shift.senderMailbox || 'me';
 
       const event = {
         subject: subjectWithCc(`${itemName} - ${newUser.firstName} ${newUser.lastName}`, resendCcPeople),
@@ -1310,7 +1300,7 @@ const DashboardPage = () => {
             <h2>${itemName}</h2>
             <p><strong>${t('invitationEmailDate')}</strong> ${date.toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}</p>
             <p><strong>${t('invitationEmailSchedule')}</strong> ${startTime} - ${endTime}</p>
-            ${shiftOrPikett.description ? `<p><strong>${t('invitationEmailDescription')}</strong> ${shiftOrPikett.description}</p>` : ''}
+            ${shift.description ? `<p><strong>${t('invitationEmailDescription')}</strong> ${shift.description}</p>` : ''}
             <hr>
             <p><em>${t('invitationSentFromDashboard')}</em></p>
           `
@@ -1341,7 +1331,7 @@ const DashboardPage = () => {
         responseRequested: true,
         allowNewTimeProposals: false,
         showAs: 'busy',
-        categories: [mode === 'shifts' ? 'Shift' : 'Pikett', itemName]
+        categories: ['Shift', itemName]
       };
 
       const graphToken = await getAccessToken();
@@ -1360,7 +1350,7 @@ const DashboardPage = () => {
 
       const createdEvent = await outlookResponse.json();
 
-      const apiBase = mode === 'shifts' ? '/api/shift-assignments' : '/api/pikett-assignments';
+      const apiBase = '/api/shift-assignments';
 
       const patchResponse = await authFetch(`${apiBase}/${resendingAssignment.id}`, {
         method: 'PATCH',
@@ -1377,21 +1367,19 @@ const DashboardPage = () => {
 
       // Carry the segment identity over, otherwise the replacement row would
       // land with segmentIndex NULL and cover the slot a second time.
-      const assignmentPayload = mode === 'shifts'
-        ? {
-            date: resendingAssignment.date,
-            shiftId: shiftOrPikett.id,
-            userId: newUser.id,
-            status: 'PENDING',
-            ccUserIds: resendCc,
-            ...(seg.segmentGroupId ? {
-              segmentStart: seg.segmentStart,
-              segmentEnd: seg.segmentEnd,
-              segmentGroupId: seg.segmentGroupId,
-              segmentIndex: seg.segmentIndex,
-            } : {}),
-          }
-        : { date: resendingAssignment.date, pikettId: shiftOrPikett.id, userId: newUser.id, status: 'PENDING', ccUserIds: resendCc };
+      const assignmentPayload = {
+        date: resendingAssignment.date,
+        shiftId: shift.id,
+        userId: newUser.id,
+        status: 'PENDING',
+        ccUserIds: resendCc,
+        ...(seg.segmentGroupId ? {
+          segmentStart: seg.segmentStart,
+          segmentEnd: seg.segmentEnd,
+          segmentGroupId: seg.segmentGroupId,
+          segmentIndex: seg.segmentIndex,
+        } : {}),
+      };
 
       const createResponse = await authFetch(apiBase, {
         method: 'POST',
@@ -1430,19 +1418,7 @@ const DashboardPage = () => {
         });
       }
 
-      let detachFailed = false;
-      if (resendingAssignment.outlookEventId && mode !== 'shifts') {
-        detachFailed = !(await detachPikettDay(resendingAssignment, resendingAssignment.outlookEventId, graphToken));
-        // The old row no longer has an invitation of its own; left syncable it
-        // would keep reading the holder's answer to the rest of the week.
-        if (!sameRow) {
-          await authFetch(`${apiBase}/${resendingAssignment.id}`, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ status: 'CANCELLED' }),
-          }).catch(() => null);
-        }
-      } else if (resendingAssignment.outlookEventId) {
+      if (resendingAssignment.outlookEventId) {
         try {
           await authFetch('/api/outlook/send-event', {
             method: 'DELETE',
@@ -1457,14 +1433,6 @@ const DashboardPage = () => {
       }
 
       await refresh(); fetchCalendarAssignments();
-
-      if (detachFailed) {
-        setActionMessage({ type: 'error', text: t('pikettDetachError') });
-        setTimeout(() => setActionMessage(null), 8000);
-        setResendingAssignment(null);
-        setSelectedNewUser(null);
-        return;
-      }
 
       setActionMessage({
         type: 'success',
@@ -1496,7 +1464,7 @@ const DashboardPage = () => {
         if (graphToken) {
           const mailbox = (mode === 'shifts' ? deletingAssignment.shift?.senderMailbox : deletingAssignment.pikett?.senderMailbox) || 'me';
           if (mode !== 'shifts') {
-            if (!(await detachPikettDay(deletingAssignment, deletingAssignment.outlookEventId, graphToken))) {
+            if (!(await detachPikettDays([deletingAssignment], graphToken))) {
               throw new Error(t('pikettDetachError'));
             }
           } else {
@@ -2941,12 +2909,12 @@ const DashboardPage = () => {
             const weekCount = reachableCount(reachable);
             const restCount = reachableCount(reachable.filter(p => p.day >= clicked));
             const options: Array<{ value: 'day' | 'rest' | 'week'; label: string }> = [
-              { value: 'day', label: t('scopeDay', { date: new Date(`${clicked}T12:00:00Z`).toLocaleDateString(locale, { weekday: 'short', day: '2-digit', month: '2-digit' }) }) },
+              { value: 'day', label: t('scopeDay', { date: dayLabel(clicked) }) },
               ...(restCount > 1 && restCount < weekCount ? [{ value: 'rest' as const, label: t('scopeRest', { count: restCount }) }] : []),
               ...(weekCount > 1 ? [{ value: 'week' as const, label: t('scopeWeek', { count: weekCount }) }] : []),
             ];
             const covered = resendScopeRows.map(r => dayOf(r.date)).sort();
-            const fmt = (d: string) => new Date(`${d}T12:00:00Z`).toLocaleDateString(locale, { day: '2-digit', month: '2-digit' });
+            const fmt = (d: string) => dayLabel(d, false);
             // Days someone else holds stay theirs unless the admin ticks them in.
             const heldElsewhere = resendScope === 'day' ? [] : pikettWeekPlan.filter(p =>
               p.heldBy && (resendScope === 'week' || p.day >= clicked));
@@ -2974,7 +2942,7 @@ const DashboardPage = () => {
                     {!includeHeldDays && (
                       <p className="text-xs text-amber-700">
                         {heldElsewhere.map(p => t('scopeHeldBy', {
-                          day: new Date(`${p.day}T12:00:00Z`).toLocaleDateString(locale, { weekday: 'short', day: '2-digit', month: '2-digit' }),
+                          day: dayLabel(p.day),
                           name: `${p.heldBy.user?.firstName} ${p.heldBy.user?.lastName}`,
                         })).join(' · ')}
                       </p>
@@ -2987,7 +2955,7 @@ const DashboardPage = () => {
                         className="h-3.5 w-3.5 accent-blue-600"
                       />
                       {t('scopeIncludeHeld', {
-                        days: heldElsewhere.map(p => `${new Date(`${p.day}T12:00:00Z`).toLocaleDateString(locale, { weekday: 'short', day: '2-digit', month: '2-digit' })} (${p.heldBy.user?.firstName} ${p.heldBy.user?.lastName})`).join(', '),
+                        days: heldElsewhere.map(p => `${dayLabel(p.day)} (${p.heldBy.user?.firstName} ${p.heldBy.user?.lastName})`).join(', '),
                       })}
                     </label>
                   </div>
@@ -3549,7 +3517,7 @@ const DashboardPage = () => {
               if (!byHolder.has(k)) byHolder.set(k, { name: `${r.pikett?.name} · ${r.user?.firstName} ${r.user?.lastName}`, days: [] });
               byHolder.get(k)!.days.push(dayOf(r.date));
             }
-            const fmt = (d: string) => new Date(`${d}T12:00:00Z`).toLocaleDateString(locale, { weekday: 'short', day: '2-digit', month: '2-digit' });
+            const fmt = (d: string) => dayLabel(d);
             return (
               <ul className="max-h-60 overflow-y-auto space-y-2 text-sm">
                 {Array.from(byHolder.values()).map(h => (
