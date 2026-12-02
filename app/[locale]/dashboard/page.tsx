@@ -7,6 +7,8 @@ import Navigation from '@/components/Navigation';
 import { useTranslations, useLocale } from 'next-intl';
 import { CcSelector } from '@/components/CcSelector';
 import { DateField } from '@/components/DateField';
+import { PikettWeekTable, PikettWeekGroup } from '@/components/PikettWeekTable';
+import { LIVE_STATUSES, addDays, dayOf, mondayOf, splitByDay, virtualPikettRow } from '@/lib/pikettWeek';
 import { subjectWithCc, ccAttendees, resolveCc, joinNames } from '@/lib/ccInvite';
 import {
   CheckCircle, XCircle, Clock3, TrendingUp, Users, Calendar, Filter,
@@ -76,11 +78,47 @@ const DashboardPage = () => {
   const [resendOutsiderSearch, setResendOutsiderSearch] = useState('');
   const [splitting, setSplitting] = useState(false);
 
+  // Pikett reassign: how far the change reaches, and the holder's days of that
+  // week it can reach (read fresh when the dialog opens).
+  const [resendScope, setResendScope] = useState<'day' | 'rest' | 'week'>('day');
+  const [pikettWeekRows, setPikettWeekRows] = useState<any[]>([]);
+  // The dialog the loaded week rows belong to: until they arrive, nothing
+  // week-wide is computed — a half-known week offered the wrong people.
+  const [pikettWeekFor, setPikettWeekFor] = useState<string | null>(null);
+  // Also take the days someone else holds, when the admin ticks it.
+  const [includeHeldDays, setIncludeHeldDays] = useState(false);
+  // Pikett list: ticked days, unfolded weeks, and a pending bulk action.
+  const [selectedPikettRows, setSelectedPikettRows] = useState<Set<string>>(new Set());
+  const [expandedPikettWeeks, setExpandedPikettWeeks] = useState<Set<string>>(new Set());
+  const [pikettBulk, setPikettBulk] = useState<{ kind: 'cancel' | 'delete'; rows: any[] } | null>(null);
+  const [pikettBulkBusy, setPikettBulkBusy] = useState(false);
+
   const [selectedUser, setSelectedUser] = useState<string>('all');
   const [selectedShift, setSelectedShift] = useState<string>('all');
   const [selectedStatus, setSelectedStatus] = useState<string>('all');
   const [selectedDate, setSelectedDate] = useState<string>('');
   const [sortByDate, setSortByDate] = useState<'asc' | 'desc' | null>('asc');
+  // Which date the list is sorted on: the shift's own date, or when it was sent.
+  const [sortField, setSortField] = useState<'date' | 'sent'>('date');
+  const [selectedSender, setSelectedSender] = useState<string>('all');
+
+  // Clicking the active column cycles asc → desc → off; another column starts at asc.
+  const toggleSort = (field: 'date' | 'sent') => {
+    if (sortField !== field) {
+      setSortField(field);
+      setSortByDate('asc');
+      return;
+    }
+    setSortByDate(prev => prev === 'asc' ? 'desc' : prev === 'desc' ? null : 'asc');
+  };
+  const sortIcon = (field: 'date' | 'sent') => {
+    if (sortField !== field || !sortByDate) {
+      return <ArrowUpDown className="w-3.5 h-3.5 text-slate-300 group-hover:text-slate-500" />;
+    }
+    return sortByDate === 'asc'
+      ? <ArrowUp className="w-3.5 h-3.5 text-blue-600" />
+      : <ArrowDown className="w-3.5 h-3.5 text-blue-600" />;
+  };
 
   const [currentPage, setCurrentPage] = useState(1);
   const [itemsPerPage, setItemsPerPage] = useState(10);
@@ -97,12 +135,15 @@ const DashboardPage = () => {
     setSelectedShift('all');
     setSelectedStatus('all');
     setSelectedDate('');
+    setSelectedSender('all');
+    setSortField('date');
+    setSortByDate('asc');
     setCurrentPage(1);
   };
 
   React.useEffect(() => {
     setCurrentPage(1);
-  }, [selectedUser, selectedShift, selectedStatus, selectedDate, dateFilter, yearFilter, selectedTeam]);
+  }, [selectedUser, selectedShift, selectedStatus, selectedDate, selectedSender, dateFilter, yearFilter, selectedTeam]);
 
   React.useEffect(() => {
     resetFilters();
@@ -156,97 +197,118 @@ const DashboardPage = () => {
     `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` +
     `T${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:00`;
 
-  const addDays = (day: string, n: number): string => {
-    const d = new Date(`${day}T12:00:00Z`);
-    d.setUTCDate(d.getUTCDate() + n);
-    return d.toISOString().slice(0, 10);
-  };
-
-  // One pikett invitation covers a holder's contiguous days (Mon 08:00 → next
-  // Mon 08:00). Taking one day out must leave the others alone: the invitation
-  // is cut back to what remains, and a second one goes out for the days after
-  // the gap when the removed day sat in the middle. Cancelling it outright took
-  // the whole week out of the holder's calendar.
-  // Returns false when Outlook could not be brought in line.
-  const detachPikettDay = async (row: any, eventId: string, graphToken: string): Promise<boolean> => {
-    const day = String(row.date).slice(0, 10);
-    const pikett = row.pikett;
-    const mailbox = pikett?.senderMailbox || 'me';
-    const headers = { 'Content-Type': 'application/json', 'X-Graph-Token': graphToken };
-
-    let siblings: any[] = [];
-    try {
-      const res = await authFetch(`/api/pikett-assignments?startDate=${addDays(day, -14)}&endDate=${addDays(day, 14)}`);
-      if (!res.ok) return false;
-      const data = await res.json();
-      siblings = (Array.isArray(data) ? data : []).filter((a: any) =>
-        a.id !== row.id && a.outlookEventId === eventId && a.status !== 'CANCELLED'
-      );
-    } catch {
-      return false;
-    }
-
-    if (siblings.length === 0) {
-      const r = await authFetch('/api/outlook/send-event', {
-        method: 'DELETE', headers, body: JSON.stringify({ mailbox, eventId }),
-      }).catch(() => null);
-      return !!r?.ok;
-    }
-
-    const days = Array.from(new Set(siblings.map((a: any) => String(a.date).slice(0, 10)))).sort();
+  // Consecutive days grouped into runs: one pikett invitation per run.
+  const contiguousRanges = (days: string[]): string[][] => {
     const ranges: string[][] = [];
-    for (const d of days) {
+    for (const d of Array.from(new Set(days)).sort()) {
       const last = ranges[ranges.length - 1];
       if (last && addDays(last[last.length - 1], 1) === d) last.push(d);
       else ranges.push([d]);
     }
+    return ranges;
+  };
+
+  // A pikett run goes from its handover hour on the first day to the same
+  // hour the day after the last one.
+  const pikettWindow = (pikett: any, range: string[]) => {
     const hour = (pikett?.startHour || '08:00').slice(0, 5);
-    const window = (r: string[]) => ({
-      start: { dateTime: `${r[0]}T${hour}:00`, timeZone: 'Europe/Zurich' },
-      end: { dateTime: `${addDays(r[r.length - 1], 1)}T${hour}:00`, timeZone: 'Europe/Zurich' },
-    });
+    return {
+      start: { dateTime: `${range[0]}T${hour}:00`, timeZone: 'Europe/Zurich' },
+      end: { dateTime: `${addDays(range[range.length - 1], 1)}T${hour}:00`, timeZone: 'Europe/Zurich' },
+    };
+  };
+
+  const buildPikettEvent = (pikett: any, holder: any, cc: any[], range: string[]) => {
+    const name = pikett?.name || '';
+    const hour = (pikett?.startHour || '08:00').slice(0, 5);
+    return {
+      subject: subjectWithCc(`${name} - ${holder.firstName} ${holder.lastName}`, cc),
+      body: { contentType: 'HTML', content: `<h2>${name}</h2><p>${hour} → ${hour}</p>` },
+      ...pikettWindow(pikett, range),
+      attendees: [
+        { emailAddress: { address: holder.email, name: `${holder.firstName} ${holder.lastName}` }, type: 'required' },
+        ...ccAttendees(cc),
+      ],
+      location: { displayName: 'Office' },
+      isReminderOn: true,
+      reminderMinutesBeforeStart: 1440,
+      responseRequested: true,
+      allowNewTimeProposals: false,
+      showAs: 'busy',
+      categories: ['Pikett', name],
+    };
+  };
+
+  // One pikett invitation covers a holder's contiguous days (Mon 08:00 → next
+  // Mon 08:00). Taking days out must leave the others alone: each invitation is
+  // cut back to what remains, a second one goes out for the days after a gap,
+  // and only an invitation with nothing left is cancelled. The rows may come
+  // from several invitations — a week already split by an earlier change.
+  // Returns false when Outlook could not be brought in line.
+  const detachPikettDays = async (rows: any[], graphToken: string): Promise<boolean> => {
+    const withEvent = rows.filter(r => r.outlookEventId);
+    if (withEvent.length === 0) return true;
+    const removedIds = new Set(rows.map(r => r.id));
+    const headers = { 'Content-Type': 'application/json', 'X-Graph-Token': graphToken };
+    const days = withEvent.map(r => dayOf(r.date)).sort();
+
+    let around: any[] = [];
+    try {
+      const res = await authFetch(`/api/pikett-assignments?startDate=${addDays(days[0], -14)}&endDate=${addDays(days[days.length - 1], 14)}`);
+      if (!res.ok) return false;
+      const data = await res.json();
+      around = Array.isArray(data) ? data : [];
+    } catch {
+      return false;
+    }
 
     let ok = true;
-    const patched = await authFetch('/api/outlook/send-event', {
-      method: 'PATCH', headers,
-      body: JSON.stringify({ mailbox, eventId, changes: window(ranges[0]) }),
-    }).catch(() => null);
-    if (!patched?.ok) ok = false;
+    for (const eventId of Array.from(new Set(withEvent.map(r => r.outlookEventId as string)))) {
+      const sample = withEvent.find(r => r.outlookEventId === eventId);
+      const pikett = sample.pikett;
+      const mailbox = pikett?.senderMailbox || 'me';
+      const siblings = around.filter((a: any) =>
+        !removedIds.has(a.id) && a.outlookEventId === eventId && a.status !== 'CANCELLED'
+      );
 
-    for (const r of ranges.slice(1)) {
-      const holder = siblings.find((a: any) => String(a.date).slice(0, 10) === r[0])?.user || row.user;
-      const cc = resolveCc(row.ccUserIds || [], users || []);
-      const name = pikett?.name || '';
-      const event = {
-        subject: subjectWithCc(`${name} - ${holder.firstName} ${holder.lastName}`, cc),
-        body: { contentType: 'HTML', content: `<h2>${name}</h2><p>${hour} → ${hour}</p>` },
-        ...window(r),
-        attendees: [
-          { emailAddress: { address: holder.email, name: `${holder.firstName} ${holder.lastName}` }, type: 'required' },
-          ...ccAttendees(cc),
-        ],
-        location: { displayName: 'Office' },
-        isReminderOn: true,
-        reminderMinutesBeforeStart: 1440,
-        responseRequested: true,
-        allowNewTimeProposals: false,
-        showAs: 'busy',
-        categories: ['Pikett', name],
-      };
-      const sent = await authFetch('/api/outlook/send-event', {
-        method: 'POST', headers, body: JSON.stringify({ mailbox, event }),
-      }).catch(() => null);
-      if (!sent?.ok) { ok = false; continue; }
-      const { eventId: newId } = await sent.json();
-      for (const a of siblings.filter((x: any) => r.includes(String(x.date).slice(0, 10)))) {
-        await authFetch(`/api/pikett-assignments/${a.id}`, {
-          method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ outlookEventId: newId }),
+      if (siblings.length === 0) {
+        const r = await authFetch('/api/outlook/send-event', {
+          method: 'DELETE', headers, body: JSON.stringify({ mailbox, eventId }),
         }).catch(() => null);
+        if (!r?.ok) ok = false;
+        continue;
+      }
+
+      const ranges = contiguousRanges(siblings.map((a: any) => dayOf(a.date)));
+      const patched = await authFetch('/api/outlook/send-event', {
+        method: 'PATCH', headers,
+        body: JSON.stringify({ mailbox, eventId, changes: pikettWindow(pikett, ranges[0]) }),
+      }).catch(() => null);
+      if (!patched?.ok) ok = false;
+
+      for (const r of ranges.slice(1)) {
+        const keeper = siblings.find((a: any) => dayOf(a.date) === r[0]);
+        const holder = keeper?.user || sample.user;
+        const cc = resolveCc(keeper?.ccUserIds || [], users || []);
+        const sent = await authFetch('/api/outlook/send-event', {
+          method: 'POST', headers,
+          body: JSON.stringify({ mailbox, event: buildPikettEvent(pikett, holder, cc, r) }),
+        }).catch(() => null);
+        if (!sent?.ok) { ok = false; continue; }
+        const { eventId: newId } = await sent.json();
+        for (const a of siblings.filter((x: any) => r.includes(dayOf(x.date)))) {
+          await authFetch(`/api/pikett-assignments/${a.id}`, {
+            method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ outlookEventId: newId }),
+          }).catch(() => null);
+        }
       }
     }
     return ok;
   };
+
+  const detachPikettDay = (row: any, eventId: string, graphToken: string) =>
+    detachPikettDays([{ ...row, outlookEventId: eventId }], graphToken);
 
   const statusDotColor = (status: string) => {
     switch (status) {
@@ -304,8 +366,8 @@ const DashboardPage = () => {
     userEmails: string[],
     windowStart = '08:00',
     windowEnd = '17:30'
-  ): Promise<Map<string, { status: string; subject?: string }>> => {
-    const unavailableMap = new Map<string, { status: string; subject?: string }>();
+  ): Promise<Map<string, { status: string; subject?: string; when?: string }>> => {
+    const unavailableMap = new Map<string, { status: string; subject?: string; when?: string }>();
 
     try {
       const accessToken = await getAccessToken();
@@ -372,8 +434,19 @@ const DashboardPage = () => {
             (item: any) => item.status === 'oof' && hours(item) >= MIN_OOF_HOURS
           );
 
+          // Shorter out-of-office blocks ("Medical", 15:30-17:30) do not make
+          // someone unavailable, but the admin must see them.
+          const shortOof = items.filter((item: any) => item.status === 'oof');
+          const hm = (v: string) => String(v || '').slice(11, 16);
+
           if (blockingOof) {
             unavailableMap.set(userEmail, { status: 'oof', subject: blockingOof.subject });
+          } else if (shortOof.length > 0) {
+            unavailableMap.set(userEmail, {
+              status: 'partial',
+              subject: shortOof[0].subject,
+              when: shortOof.map((i: any) => `${hm(i.start?.dateTime)}-${hm(i.end?.dateTime)}`).join(', '),
+            });
           } else if (items.length === 0 && userSchedule.availabilityView) {
             // Fallback when scheduleItems are absent: 3 marks out-of-office.
             // Code 2 (busy) is deliberately ignored — see above.
@@ -437,11 +510,70 @@ const DashboardPage = () => {
     return uniqueEligible;
   };
 
+  // What a pikett reassign can reach, day by day over Monday to Sunday: the
+  // day held by the same person, a day nobody holds (deleted, refused,
+  // cancelled), or a day someone else still holds — left out and named, so a
+  // week-wide change never takes a day from another person silently.
+  const pikettWeekLoaded = mode === 'shifts' || (!!resendingAssignment && pikettWeekFor === resendingAssignment.id);
+
+  const pikettWeekPlan = useMemo(() => {
+    if (!resendingAssignment || mode === 'shifts' || !pikettWeekLoaded) return [];
+    const clicked = dayOf(resendingAssignment.date);
+    const monday = mondayOf(clicked);
+    const byDay = splitByDay(pikettWeekRows);
+    const holderId = resendingAssignment.userId || null;
+    return Array.from({ length: 7 }, (_, i) => addDays(monday, i)).map(day => {
+      if (day === clicked) return { day, row: resendingAssignment, heldBy: null as any };
+      const cur = byDay.get(day)?.current;
+      if (!cur) return { day, row: virtualPikettRow(resendingAssignment.pikett, day), heldBy: null };
+      if (cur.userId === holderId || !LIVE_STATUSES.has(cur.status)) return { day, row: cur, heldBy: null };
+      return { day, row: includeHeldDays ? cur : null, heldBy: cur };
+    });
+  }, [resendingAssignment, pikettWeekRows, mode, pikettWeekLoaded, includeHeldDays]);
+
+  const resendScopeRows = useMemo(() => {
+    if (!resendingAssignment || mode === 'shifts') return [];
+    const clicked = dayOf(resendingAssignment.date);
+    if (resendScope === 'day') return [resendingAssignment];
+    if (!pikettWeekLoaded) return [];
+    return pikettWeekPlan
+      .filter(p => p.row && (resendScope === 'week' || p.day >= clicked))
+      .map(p => p.row);
+  }, [resendingAssignment, pikettWeekPlan, resendScope, mode, pikettWeekLoaded]);
+
+  React.useEffect(() => {
+    setPikettWeekFor(null);
+    if (!resendingAssignment || mode === 'shifts') { setPikettWeekRows([]); return; }
+    const monday = mondayOf(dayOf(resendingAssignment.date));
+    let stale = false;
+    (async () => {
+      try {
+        const res = await authFetch(`/api/pikett-assignments?startDate=${monday}&endDate=${addDays(monday, 6)}`);
+        const data = res.ok ? await res.json() : [];
+        if (stale) return;
+        setPikettWeekRows((Array.isArray(data) ? data : []).filter((a: any) =>
+          a.pikettId === resendingAssignment.pikettId
+        ));
+        setPikettWeekFor(resendingAssignment.id);
+      } catch {
+        if (!stale) { setPikettWeekRows([]); setPikettWeekFor(resendingAssignment.id); }
+      }
+    })();
+    return () => { stale = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resendingAssignment, mode]);
+
   React.useEffect(() => {
     if (!resendingAssignment) {
       setUsersAvailability({ available: [], alreadyAssigned: [], refused: [], unavailable: [] });
       return;
     }
+
+    if (mode !== 'shifts' && resendScope !== 'day' && resendScopeRows.length === 0) {
+      setCheckingAvailability(true);
+      return;
+    }
+    let stale = false;
 
     const calculateAvailability = async () => {
       setCheckingAvailability(true);
@@ -451,147 +583,177 @@ const DashboardPage = () => {
           const dt = new Date(dateVal);
           return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
         };
-        const dateStr = normalizeDate(resendingAssignment.date);
         const isPikett = mode !== 'shifts';
         const shift = isPikett ? resendingAssignment.pikett : resendingAssignment.shift;
+        // A pikett reassign can cover several days: someone is offered only if
+        // free on all of them.
+        const scopeRows = isPikett && resendScopeRows.length > 0 ? resendScopeRows : [resendingAssignment];
+        const dates = isPikett
+          ? scopeRows.map((r: any) => dayOf(r.date))
+          : [normalizeDate(resendingAssignment.date)];
+        const ownIds = new Set(scopeRows.map((r: any) => r.id));
 
         const eligibleUsers = getEligibleUsersForShift(shift);
+        const eligibleEmails = eligibleUsers.filter(u => u.email).map(u => u.email);
 
-        // Fetch assignments across prev/current/next day for accurate checks
-        const assignmentDate = new Date(dateStr);
-        const prevDate = new Date(assignmentDate);
-        prevDate.setDate(prevDate.getDate() - 1);
-        const nextDate = new Date(assignmentDate);
-        nextDate.setDate(nextDate.getDate() + 1);
-        const prevDateStr = normalizeDate(prevDate);
-        const nextDateStr = normalizeDate(nextDate);
-
+        // Every row from the day before the first date to the day after the last.
+        const firstDate = new Date(dates[0]);
+        firstDate.setDate(firstDate.getDate() - 1);
+        const lastDate = new Date(dates[dates.length - 1]);
+        lastDate.setDate(lastDate.getDate() + 1);
         let dateAssignments = assignments;
         try {
-          const res = await authFetch(`/api/${isPikett ? 'pikett' : 'shift'}-assignments?startDate=${prevDateStr}&endDate=${nextDateStr}`);
-          if (res.ok) {
-            dateAssignments = await res.json();
-          } else {
-          }
-        } catch (e) {
+          const res = await authFetch(`/api/${isPikett ? 'pikett' : 'shift'}-assignments?startDate=${normalizeDate(firstDate)}&endDate=${normalizeDate(lastDate)}`);
+          if (res.ok) dateAssignments = await res.json();
+        } catch {
+          // Fall back on the list already loaded.
         }
 
-        const eligibleEmails = eligibleUsers.filter(u => u.email).map(u => u.email);
-        const unavailableUsersMap = await fetchUnavailableUsersForDate(
-          dateStr,
-          eligibleEmails,
-          // A pikett day starts at its handover hour and runs past midnight;
-          // the rest of this date is what can be checked here.
-          isPikett ? (shift?.startHour || '08:00').slice(0, 5) : (shift?.startTime || '08:00').slice(0, 5),
-          isPikett ? '23:59' : (shift?.endTime || '17:30').slice(0, 5)
-        );
+        type Verdict = { kind: 'refused' | 'assigned' | 'unavailable' | 'partial' | 'available'; reason?: string };
+        const evaluate = async (dateStr: string): Promise<Map<string, Verdict>> => {
+          const out = new Map<string, Verdict>();
+          const prev = new Date(dateStr); prev.setDate(prev.getDate() - 1);
+          const next = new Date(dateStr); next.setDate(next.getDate() + 1);
+          const prevDateStr = normalizeDate(prev);
+          const nextDateStr = normalizeDate(next);
+          const unavailableUsersMap = await fetchUnavailableUsersForDate(
+            dateStr,
+            eligibleEmails,
+            // A pikett day starts at its handover hour and runs past midnight;
+            // the rest of this date is what can be checked here.
+            isPikett ? (shift?.startHour || '08:00').slice(0, 5) : (shift?.startTime || '08:00').slice(0, 5),
+            isPikett ? '23:59' : (shift?.endTime || '17:30').slice(0, 5)
+          );
 
+          for (const user of eligibleUsers) {
+            const cal = unavailableUsersMap.get(user.email?.toLowerCase());
+            // Partly away: still offered, with the times, after those fully free.
+            const partial: Verdict | null = cal?.status === 'partial'
+              ? { kind: 'partial', reason: `${t('reasonOutOfOffice')} ${cal.when}` }
+              : null;
+            // A partial absence leads the reasons of someone set aside for
+            // another one, so it never goes unseen.
+            const unavailableBecause = (reason: string) =>
+              out.set(user.id, { kind: 'unavailable', reason: partial ? `${partial.reason} · ${reason}` : reason });
+            const refusedAssignment = dateAssignments.find(a =>
+              normalizeDate(a.date) === dateStr &&
+              a.userId === user.id &&
+              (isPikett
+                ? (a as any).pikettId === (resendingAssignment as any).pikettId
+                : (a as any).shiftId === (resendingAssignment as any).shiftId) &&
+              a.status === 'REFUSED'
+            );
+            if (refusedAssignment) { out.set(user.id, { kind: 'refused' }); continue; }
+
+            const activeAssignmentToday = dateAssignments.find(a =>
+              normalizeDate(a.date) === dateStr &&
+              a.userId === user.id &&
+              !ownIds.has(a.id) &&
+              a.status !== 'REFUSED' &&
+              a.status !== 'CANCELLED'
+            );
+            if (activeAssignmentToday) {
+              out.set(user.id, {
+                kind: 'assigned',
+                reason: (activeAssignmentToday as any).shift?.name || (activeAssignmentToday as any).pikett?.name || 'Shift',
+              });
+              continue;
+            }
+
+            const canton = user.location || 'BE';
+            if (isUserOnHoliday(canton, dateStr)) {
+              const holidayForDate = holidays.find(h => normalizeDate(h.date) === dateStr && h.cantons.includes(canton));
+              out.set(user.id, {
+                kind: 'unavailable',
+                reason: holidayForDate ? t('reasonHolidayWithName', { name: holidayForDate.name }) : t('reasonHoliday'),
+              });
+              continue;
+            }
+
+            // A pikett is on call around the clock, weekends included: working
+            // days and adjacent days do not apply to it.
+            if (!isPikett && !isUserWorkingOnDay(user, dateStr, shift?.startTime)) {
+              // A global joker (workPercent 0) never "works today" — saying so
+              // hides why they are really set aside.
+              const isGlobalJoker = (user.workPercent ?? 100) === 0;
+              unavailableBecause(isGlobalJoker ? t('ccJoker') : t('reasonNotWorkingToday'));
+              continue;
+            }
+
+            // Reserve for this shift only: still pickable, but flagged as such.
+            if (((shift as any)?.jokerUserIds || []).includes(user.id)) {
+              unavailableBecause(t('jokerForShift'));
+              continue;
+            }
+
+            if (cal?.status === 'oof') {
+              out.set(user.id, { kind: 'unavailable', reason: t('reasonOutOfOffice') });
+              continue;
+            }
+
+            if (!isPikett) {
+              const consecutive = dateAssignments.filter(a => {
+                const d = normalizeDate(a.date);
+                return (d === prevDateStr || d === nextDateStr) &&
+                  a.userId === user.id && a.status !== 'REFUSED' && a.status !== 'CANCELLED';
+              });
+              if (consecutive.length > 0) {
+                const names = consecutive.map(a => (a as any).shift?.name || (a as any).pikett?.name || 'Shift').join(', ');
+                unavailableBecause(t('reasonConsecutiveShift', { shifts: names }));
+                continue;
+              }
+            }
+
+            out.set(user.id, partial || { kind: 'available' });
+          }
+          return out;
+        };
+
+        const perDate: Array<[string, Map<string, Verdict>]> = [];
+        for (const d of dates) perDate.push([d, await evaluate(d)]);
+
+        // The worst day decides; the days are named when several are at stake.
+        const rank = { refused: 4, assigned: 3, unavailable: 2, partial: 1, available: 0 } as const;
+        const dayLabel = (d: string) =>
+          new Date(`${d}T12:00:00Z`).toLocaleDateString(locale, { day: '2-digit', month: '2-digit' });
         const available: any[] = [];
         const alreadyAssigned: any[] = [];
         const refused: any[] = [];
         const unavailable: Array<{ user: any; reason: string }> = [];
 
         for (const user of eligibleUsers) {
-          const refusedAssignment = dateAssignments.find(a =>
-            normalizeDate(a.date) === dateStr &&
-            a.userId === user.id &&
-            (isPikett
-              ? (a as any).pikettId === (resendingAssignment as any).pikettId
-              : (a as any).shiftId === (resendingAssignment as any).shiftId) &&
-            a.status === 'REFUSED'
-          );
-
-          if (refusedAssignment) {
-            refused.push(user);
-            continue;
-          }
-
-          const activeAssignmentToday = dateAssignments.find(a =>
-            normalizeDate(a.date) === dateStr &&
-            a.userId === user.id &&
-            a.id !== resendingAssignment.id &&
-            a.status !== 'REFUSED' &&
-            a.status !== 'CANCELLED'
-          );
-
-          if (activeAssignmentToday) {
-            alreadyAssigned.push({ ...user, _assignedShiftName: (activeAssignmentToday as any).shift?.name || (activeAssignmentToday as any).pikett?.name || 'Shift' });
-            continue;
-          }
-
-          const canton = user.location || 'BE';
-          if (isUserOnHoliday(canton, dateStr)) {
-            const holidayForDate = holidays.find(h => {
-              const hDateStr = normalizeDate(h.date);
-              return hDateStr === dateStr && h.cantons.includes(canton);
-            });
-            unavailable.push({
-              user,
-              reason: holidayForDate ? t('reasonHolidayWithName', { name: holidayForDate.name }) : t('reasonHoliday')
-            });
-            continue;
-          }
-
-          // A pikett is on call around the clock, weekends included: working
-          // days and adjacent days do not apply to it.
-          if (!isPikett && !isUserWorkingOnDay(user, dateStr, shift?.startTime)) {
-            // A global joker (workPercent 0) never "works today" — saying so
-            // hides why they are really set aside.
-            const isGlobalJoker = (user.workPercent ?? 100) === 0;
-            unavailable.push({
-              user,
-              reason: isGlobalJoker ? t('ccJoker') : t('reasonNotWorkingToday'),
-            });
-            continue;
-          }
-
-          // Reserve for this shift only: still pickable, but flagged as such.
-          if (((shift as any)?.jokerUserIds || []).includes(user.id)) {
-            unavailable.push({ user, reason: t('jokerForShift') });
-            continue;
-          }
-
-          const userCalendarStatus = unavailableUsersMap.get(user.email?.toLowerCase());
-          if (userCalendarStatus) {
-            if (userCalendarStatus.status === 'oof') {
-              unavailable.push({ user, reason: t('reasonOutOfOffice') });
-              continue;
+          let worst: Verdict = { kind: 'available' };
+          const badDays: string[] = [];
+          const reasons = new Set<string>();
+          for (const [d, verdicts] of perDate) {
+            const v = verdicts.get(user.id) || { kind: 'available' as const };
+            if (v.kind !== 'available') {
+              badDays.push(dayLabel(d));
+              if (v.reason) reasons.add(v.reason);
             }
+            if (rank[v.kind] > rank[worst.kind]) worst = v;
           }
-
-          const hasConsecutiveShift = !isPikett && dateAssignments.some(a => {
-            const aDateNorm = normalizeDate(a.date);
-            return (aDateNorm === prevDateStr || aDateNorm === nextDateStr) &&
-              a.userId === user.id &&
-              a.status !== 'REFUSED' &&
-              a.status !== 'CANCELLED';
-          });
-
-          if (hasConsecutiveShift) {
-            const consecutiveAssignments = dateAssignments.filter(a => {
-              const aDateNorm = normalizeDate(a.date);
-              return (aDateNorm === prevDateStr || aDateNorm === nextDateStr) &&
-                a.userId === user.id &&
-                a.status !== 'REFUSED' &&
-                a.status !== 'CANCELLED';
-            });
-            const shiftNames = consecutiveAssignments.map(a => (a as any).shift?.name || (a as any).pikett?.name || 'Shift').join(', ');
-            unavailable.push({ user, reason: t('reasonConsecutiveShift', { shifts: shiftNames }) });
-            continue;
-          }
-
-          available.push(user);
+          const suffix = dates.length > 1 && badDays.length > 0 ? ` (${badDays.join(', ')})` : '';
+          if (worst.kind === 'refused') refused.push(user);
+          else if (worst.kind === 'assigned') alreadyAssigned.push({ ...user, _assignedShiftName: `${worst.reason}${suffix}` });
+          else if (worst.kind === 'unavailable') unavailable.push({ user, reason: `${Array.from(reasons).join(', ')}${suffix}` });
+          else if (worst.kind === 'partial') available.push({ ...user, _partialAbsence: `${Array.from(reasons).join(', ')}${suffix}` });
+          else available.push(user);
         }
+        // Fully free first.
+        available.sort((a, b) => Number(!!a._partialAbsence) - Number(!!b._partialAbsence));
 
-        setUsersAvailability({ available, alreadyAssigned, refused, unavailable });
+        if (!stale) setUsersAvailability({ available, alreadyAssigned, refused, unavailable });
       } catch (error) {
       } finally {
-        setCheckingAvailability(false);
+        if (!stale) setCheckingAvailability(false);
       }
     };
 
     calculateAvailability();
-  }, [resendingAssignment, assignments, users, mode]);
+    return () => { stale = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resendingAssignment, assignments, users, mode, resendScopeRows, resendScope]);
 
   // Seed the dialog with two halves of the shift window, rounded to the hour
   // boundary in the middle, so the admin only adjusts what differs.
@@ -609,7 +771,9 @@ const DashboardPage = () => {
     });
   };
 
-  const openResendDialog = async (assignment: any) => {
+  const openResendDialog = async (assignment: any, scope: 'day' | 'rest' | 'week' = 'day') => {
+    setResendScope(scope);
+    setIncludeHeldDays(false);
     // Read the row back first: a sync may have dropped someone who declined
     // since this table was loaded, and prefilling from stale memory would
     // invite them all over again.
@@ -618,6 +782,7 @@ const DashboardPage = () => {
     // Fold the outsiders group back for each new dialog.
     setResendOutsidersOpen(false);
     setResendOutsiderSearch('');
+    if (assignment._virtual) return;
     try {
       const apiBase = mode === 'shifts' ? '/api/shift-assignments' : '/api/pikett-assignments';
       const res = await authFetch(`${apiBase}/${assignment.id}`);
@@ -940,8 +1105,163 @@ const DashboardPage = () => {
     }
   };
 
+  // Hand pikett days over to someone else: one invitation for the new holder
+  // per run of days, the old holder's invitations cut back around them, and
+  // the old rows kept as history (a refusal stays a refusal).
+  const handlePikettReassign = async () => {
+    if (!resendingAssignment || !selectedNewUser) return;
+    setResending(true);
+    try {
+      const newUser = users?.find(u => u.id === selectedNewUser);
+      if (!newUser) throw new Error(t('userNotFound'));
+      const pikett = resendingAssignment.pikett;
+      const rows = (resendScopeRows.length > 0 ? resendScopeRows : [resendingAssignment])
+        .slice().sort((a: any, b: any) => dayOf(a.date).localeCompare(dayOf(b.date)));
+      const days = rows.map((r: any) => dayOf(r.date));
+      const cc = resolveCc(resendCc, users || []);
+      const graphToken = await getAccessToken();
+      if (!graphToken) throw new Error('No Graph access token');
+      const headers = { 'Content-Type': 'application/json', 'X-Graph-Token': graphToken };
+      const jsonHeaders = { 'Content-Type': 'application/json' };
+      const mailbox = pikett?.senderMailbox || 'me';
+      const nowIso = new Date().toISOString();
+
+      // One invitation per run of consecutive days for the new holder.
+      const eventByDay = new Map<string, string>();
+      for (const range of contiguousRanges(days)) {
+        const res = await authFetch('/api/outlook/send-event', {
+          method: 'POST', headers,
+          body: JSON.stringify({ mailbox, event: buildPikettEvent(pikett, newUser, cc, range) }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err?.graphError || err?.error || t('outlookSendError'));
+        }
+        const { eventId } = await res.json();
+        range.forEach(d => eventByDay.set(d, eventId));
+      }
+
+      // Cut those days out of the invitations they sit in now, before the
+      // rows point at the new one. Empty days have none.
+      const detachOk = await detachPikettDays(
+        rows.filter((r: any) => !r._virtual && r.outlookEventId && r.status !== 'CANCELLED'),
+        graphToken
+      );
+
+      // Days the new holder already had keep their row; the others get one.
+      const kept = rows.filter((r: any) => !r._virtual && r.userId === newUser.id);
+      const handed = rows.filter((r: any) => r._virtual || r.userId !== newUser.id);
+
+      for (const r of kept) {
+        await authFetch(`/api/pikett-assignments/${r.id}`, {
+          method: 'PATCH', headers: jsonHeaders,
+          // A new invitation needs a new answer.
+          body: JSON.stringify({
+            outlookEventId: eventByDay.get(dayOf(r.date)), ccUserIds: resendCc, resentAt: nowIso,
+            status: 'PENDING', respondedAt: null,
+          }),
+        });
+      }
+
+      if (handed.length > 0) {
+        const createRes = await authFetch('/api/pikett-assignments', {
+          method: 'POST', headers: jsonHeaders,
+          body: JSON.stringify({
+            assignments: handed.map((r: any) => ({
+              date: dayOf(r.date), pikettId: pikett.id, userId: newUser.id, status: 'PENDING', ccUserIds: resendCc,
+            })),
+          }),
+        });
+        if (!createRes.ok) throw new Error(t('createError'));
+        const created: any[] = ((await createRes.json()).assignments || [])
+          .filter((a: any) => a.userId === newUser.id && a.pikettId === pikett.id);
+        for (const old of handed) {
+          const d = dayOf(old.date);
+          const row = created.find(a => dayOf(a.date) === d);
+          if (!row) continue;
+          // An earlier cancelled row of the same person and day is reused
+          // (one row per day and person), so it is reset as well.
+          await authFetch(`/api/pikett-assignments/${row.id}`, {
+            method: 'PATCH', headers: jsonHeaders,
+            body: JSON.stringify({
+              outlookEventId: eventByDay.get(d), ccUserIds: resendCc,
+              status: 'PENDING', resent: false, resentAt: null, respondedAt: null,
+              resentFromId: old._virtual ? null : old.id,
+            }),
+          });
+        }
+        // The rows taken over stay as history: a refusal stays a refusal.
+        for (const old of handed.filter((r: any) => !r._virtual)) {
+          await authFetch(`/api/pikett-assignments/${old.id}`, {
+            method: 'PATCH', headers: jsonHeaders,
+            body: JSON.stringify({
+              resent: true, resentAt: nowIso,
+              ...(LIVE_STATUSES.has(old.status) ? { status: 'CANCELLED' } : {}),
+            }),
+          });
+        }
+      }
+
+      await refresh(); fetchCalendarAssignments();
+      setActionMessage(detachOk
+        ? { type: 'success', text: t('resendSuccess', { name: `${newUser.firstName} ${newUser.lastName}` }) }
+        : { type: 'error', text: t('pikettDetachError') });
+      setTimeout(() => setActionMessage(null), detachOk ? 5000 : 8000);
+      setResendingAssignment(null);
+      setSelectedNewUser(null);
+    } catch (error) {
+      setActionMessage({ type: 'error', text: error instanceof Error ? error.message : t('resendError') });
+      setTimeout(() => setActionMessage(null), 5000);
+    } finally {
+      setResending(false);
+    }
+  };
+
+  // Cancel or delete several pikett days at once. Cancelling touches only
+  // days still live and keeps their rows as history; deleting removes the
+  // rows. Either way each invitation is cut back once, not day by day.
+  const runPikettBulk = async () => {
+    if (!pikettBulk) return;
+    const { kind, rows } = pikettBulk;
+    const targets = kind === 'cancel'
+      ? rows.filter(r => r.status === 'PENDING' || r.status === 'TENTATIVE' || r.status === 'ACCEPTED')
+      : rows;
+    setPikettBulkBusy(true);
+    try {
+      let outlookOk = true;
+      const withEvent = targets.filter(r => r.outlookEventId && r.status !== 'CANCELLED');
+      if (withEvent.length > 0) {
+        const graphToken = await getAccessToken();
+        outlookOk = graphToken ? await detachPikettDays(withEvent, graphToken) : false;
+      }
+      let done = 0;
+      for (const r of targets) {
+        const res = kind === 'cancel'
+          ? await authFetch(`/api/pikett-assignments/${r.id}`, {
+              method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ status: 'CANCELLED' }),
+            })
+          : await authFetch(`/api/pikett-assignments/${r.id}`, { method: 'DELETE' });
+        if (res.ok) done++;
+      }
+      await refresh(); fetchCalendarAssignments();
+      setSelectedPikettRows(new Set());
+      setPikettBulk(null);
+      setActionMessage(outlookOk
+        ? { type: 'success', text: t('bulkDone', { count: done }) }
+        : { type: 'error', text: t('pikettDetachError') });
+      setTimeout(() => setActionMessage(null), outlookOk ? 5000 : 8000);
+    } catch {
+      setActionMessage({ type: 'error', text: t('deleteError') });
+      setTimeout(() => setActionMessage(null), 5000);
+    } finally {
+      setPikettBulkBusy(false);
+    }
+  };
+
   const handleResend = async () => {
     if (!resendingAssignment || !selectedNewUser) return;
+    if (mode !== 'shifts') return handlePikettReassign();
 
     setResending(true);
 
@@ -1100,7 +1420,12 @@ const DashboardPage = () => {
           body: JSON.stringify({
             outlookEventId: createdEvent.eventId,
             ccUserIds: resendCc,
-            ...(sameRow ? {} : { resentFromId: resendingAssignment.id }),
+            // Same person: the row is the new invitation too. Its old answer no
+            // longer applies, and it must stay resendable — it was not handed
+            // to anyone else. resentAt keeps the trace.
+            ...(sameRow
+              ? { status: 'PENDING', respondedAt: null, resent: false }
+              : { resentFromId: resendingAssignment.id }),
           })
         });
       }
@@ -1269,20 +1594,67 @@ const DashboardPage = () => {
       });
     }
 
+    if (selectedSender !== 'all') {
+      filtered = filtered.filter(a =>
+        selectedSender === 'none' ? !(a as any).sentById : (a as any).sentById === selectedSender
+      );
+    }
+
     if (sortByDate) {
-      filtered.sort((a, b) => {
-        const dateA = new Date(a.date).getTime();
-        const dateB = new Date(b.date).getTime();
-        return sortByDate === 'asc' ? dateA - dateB : dateB - dateA;
-      });
+      // A resend creates its own row, so createdAt is when that row went out.
+      const key = (a: any) => new Date(sortField === 'sent' ? a.createdAt : a.date).getTime();
+      filtered.sort((a, b) => sortByDate === 'asc' ? key(a) - key(b) : key(b) - key(a));
     }
 
     return filtered;
-  }, [assignments, selectedUser, selectedShift, selectedStatus, selectedDate, sortByDate]);
+  }, [assignments, selectedUser, selectedShift, selectedStatus, selectedDate, selectedSender, sortByDate, sortField]);
+
+  // Admins who sent something in the current list, for the "sent by" filter.
+  const senders = useMemo(() => {
+    const map = new Map<string, any>();
+    let unknown = false;
+    for (const a of assignments as any[]) {
+      if (a.sentBy?.id) map.set(a.sentBy.id, a.sentBy);
+      else unknown = true;
+    }
+    const list = Array.from(map.values())
+      .sort((x, y) => `${x.lastName} ${x.firstName}`.localeCompare(`${y.lastName} ${y.firstName}`));
+    return { list, unknown };
+  }, [assignments]);
+
+  // Piketts are listed by holder and week: the unit they are planned and
+  // changed in.
+  const pikettWeekGroups = useMemo((): PikettWeekGroup[] => {
+    if (mode === 'shifts') return [];
+    const groups = new Map<string, PikettWeekGroup>();
+    for (const a of filteredAssignments as any[]) {
+      const monday = mondayOf(dayOf(a.date));
+      const key = `${a.pikettId}|${monday}`;
+      if (!groups.has(key)) groups.set(key, { key, monday, pikett: a.pikett, rows: [] });
+      groups.get(key)!.rows.push(a);
+    }
+    const list = Array.from(groups.values());
+    for (const g of list) g.rows.sort((x, y) => dayOf(x.date).localeCompare(dayOf(y.date)));
+    const dir = sortByDate === 'desc' ? -1 : 1;
+    // Sorted on send date, a week counts from its latest row: the last time
+    // anything in it went out.
+    const sentAt = (g: PikettWeekGroup) => Math.max(...g.rows.map(r => new Date(r.createdAt).getTime()));
+    return list.sort((x, y) =>
+      (sortField === 'sent' ? dir * (sentAt(x) - sentAt(y)) : dir * x.monday.localeCompare(y.monday)) ||
+      (x.pikett?.name || '').localeCompare(y.pikett?.name || ''));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filteredAssignments, mode, sortByDate, sortField]);
+
+  const listLength = mode === 'shifts' ? filteredAssignments.length : pikettWeekGroups.length;
 
   const totalPages = useMemo(() => {
-    return Math.ceil(filteredAssignments.length / itemsPerPage);
-  }, [filteredAssignments.length, itemsPerPage]);
+    return Math.ceil(listLength / itemsPerPage);
+  }, [listLength, itemsPerPage]);
+
+  const pagedPikettWeeks = useMemo(() => {
+    const startIndex = (currentPage - 1) * itemsPerPage;
+    return pikettWeekGroups.slice(startIndex, startIndex + itemsPerPage);
+  }, [pikettWeekGroups, currentPage, itemsPerPage]);
 
   const paginatedAssignments = useMemo(() => {
     const startIndex = (currentPage - 1) * itemsPerPage;
@@ -1291,6 +1663,41 @@ const DashboardPage = () => {
   }, [filteredAssignments, currentPage, itemsPerPage]);
 
   const recentAssignments = paginatedAssignments;
+
+  // Rows handed to someone else: another row points back at them.
+  const handedOverIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const a of assignments as any[]) if (a.resentFromId) ids.add(a.resentFromId);
+    return ids;
+  }, [assignments]);
+
+  // Every slot (date + shift or pikett) keeps a way to be resent: its live
+  // rows not handed over, and in any case its most recent row — so a slot
+  // whose replacement was deleted, or that everybody refused, never ends up
+  // stuck without a Resend button.
+  const resendableIds = useMemo(() => {
+    const slots = new Map<string, any[]>();
+    for (const a of assignments as any[]) {
+      const key = mode === 'shifts'
+        ? `${dayOf(a.date)}|${a.shiftId}|${a.segmentIndex ?? 0}`
+        : `${dayOf(a.date)}|${a.pikettId}`;
+      if (!slots.has(key)) slots.set(key, []);
+      slots.get(key)!.push(a);
+    }
+    const ids = new Set<string>();
+    for (const rows of slots.values()) {
+      // A live row always offers it — even one marked handed over, since
+      // handing a slot back reuses the person's old row. Otherwise the most
+      // recent row does.
+      const live = rows.filter(a => LIVE_STATUSES.has(a.status));
+      const standing = live.filter(a => !handedOverIds.has(a.id));
+      const chosen = standing.length > 0 ? standing : live;
+      if (chosen.length > 0) chosen.forEach(a => ids.add(a.id));
+      else ids.add(rows.reduce((x, y) => new Date(y.createdAt) > new Date(x.createdAt) ? y : x).id);
+    }
+    return ids;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [assignments, handedOverIds, mode]);
 
   const getStatusBadge = (status: string) => {
     const configs = {
@@ -1451,9 +1858,12 @@ const DashboardPage = () => {
               </SelectTrigger>
               <SelectContent>
                 {(() => {
-                  // Only years that actually hold shifts, plus the current one,
-                  // so the list never offers an empty selection.
-                  const years = new Set<number>([new Date().getFullYear()]);
+                  // The loaded list only holds the selected year, so the
+                  // neighbouring years are always offered: planning runs ahead
+                  // into next year, and last year stays one click away.
+                  const cy = new Date().getFullYear();
+                  const years = new Set<number>([cy - 1, cy, cy + 1]);
+                  if (typeof yearFilter === 'number') years.add(yearFilter);
                   for (const a of (assignments || [])) {
                     const y = new Date((a as any).date).getFullYear();
                     if (!Number.isNaN(y)) years.add(y);
@@ -1619,7 +2029,7 @@ const DashboardPage = () => {
 
                 {/* Filters */}
                 <div className="mt-4 pt-4 border-t">
-                  <div className="grid grid-cols-5 gap-4">
+                  <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-7 gap-4">
                     {/* Filter by user */}
                     <div className="flex flex-col gap-2">
                       <label className="text-xs font-medium text-slate-600">{t('userFilter')}</label>
@@ -1694,6 +2104,50 @@ const DashboardPage = () => {
                       </Select>
                     </div>
 
+                    {/* Sort: the same choice as clicking the Date / Sent by headers */}
+                    <div className="flex flex-col gap-2">
+                      <label className="text-xs font-medium text-slate-600">{t('sortBy')}</label>
+                      <Select
+                        value={sortByDate ? `${sortField}-${sortByDate}` : 'none'}
+                        onValueChange={(v) => {
+                          if (v === 'none') { setSortByDate(null); return; }
+                          const [field, dir] = v.split('-') as ['date' | 'sent', 'asc' | 'desc'];
+                          setSortField(field);
+                          setSortByDate(dir);
+                        }}
+                      >
+                        <SelectTrigger className="w-full">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="sent-desc">{t('sortSentNewest')}</SelectItem>
+                          <SelectItem value="sent-asc">{t('sortSentOldest')}</SelectItem>
+                          <SelectItem value="date-asc">{t('sortDateAsc')}</SelectItem>
+                          <SelectItem value="date-desc">{t('sortDateDesc')}</SelectItem>
+                          <SelectItem value="none">{t('sortNone')}</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    {/* Filter by sender */}
+                    <div className="flex flex-col gap-2">
+                      <label className="text-xs font-medium text-slate-600">{t('sentBy')}</label>
+                      <Select value={selectedSender} onValueChange={setSelectedSender}>
+                        <SelectTrigger className="w-full">
+                          <SelectValue placeholder={t('allFilter')} />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="all">{t('allFilter')}</SelectItem>
+                          {senders.list.map((u: any) => (
+                            <SelectItem key={u.id} value={u.id}>
+                              {u.firstName} {u.lastName}
+                            </SelectItem>
+                          ))}
+                          {senders.unknown && <SelectItem value="none">{t('senderUnknown')}</SelectItem>}
+                        </SelectContent>
+                      </Select>
+                    </div>
+
                     {/* Reset button - aligned with Actions */}
                     <div className="flex flex-col gap-2">
                       <label className="text-xs font-medium text-slate-600 invisible">Actions</label>
@@ -1732,7 +2186,82 @@ const DashboardPage = () => {
                   </div>
                 ) : (
                   <>
+                    {mode !== 'shifts' && selectedPikettRows.size > 0 && (() => {
+                      const picked = (assignments as any[]).filter(a => selectedPikettRows.has(a.id));
+                      return (
+                        <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2">
+                          <span className="text-sm font-medium text-blue-900">{t('selectedDays', { count: picked.length })}</span>
+                          <div className="ml-auto flex flex-wrap items-center gap-2">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => setPikettBulk({ kind: 'cancel', rows: picked })}
+                              className="bg-white hover:bg-amber-50 hover:text-amber-700 hover:border-amber-300"
+                            >
+                              <XCircle className="w-4 h-4 mr-1.5" />{t('bulkCancel')}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => setPikettBulk({ kind: 'delete', rows: picked })}
+                              className="bg-white hover:bg-red-50 hover:text-red-600 hover:border-red-300"
+                            >
+                              <Trash2 className="w-4 h-4 mr-1.5" />{t('bulkDelete')}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => setSelectedPikettRows(new Set())}
+                              className="text-blue-800 hover:bg-blue-100"
+                            >
+                              {t('clearSelection')}
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })()}
                     <div className="overflow-x-auto">
+                      {mode !== 'shifts' ? (
+                        <PikettWeekTable
+                          groups={pagedPikettWeeks}
+                          selected={selectedPikettRows}
+                          expanded={expandedPikettWeeks}
+                          onToggleRow={(id) => setSelectedPikettRows(prev => {
+                            const next = new Set(prev);
+                            if (next.has(id)) next.delete(id); else next.add(id);
+                            return next;
+                          })}
+                          onToggleRows={(ids, select) => setSelectedPikettRows(prev => {
+                            const next = new Set(prev);
+                            ids.forEach(id => (select ? next.add(id) : next.delete(id)));
+                            return next;
+                          })}
+                          onToggleExpanded={(key) => setExpandedPikettWeeks(prev => {
+                            const next = new Set(prev);
+                            if (next.has(key)) next.delete(key); else next.add(key);
+                            return next;
+                          })}
+                          onReassign={(row, scope) => openResendDialog(row, scope)}
+                          onCancelRows={(rows) => setPikettBulk({ kind: 'cancel', rows })}
+                          onDeleteRows={(rows) => setPikettBulk({ kind: 'delete', rows })}
+                          onDeleteRow={(row) => setDeletingAssignment(row)}
+                          renderStatus={getStatusBadge}
+                          ccLabel={(row) => ((row.ccUserIds?.length ?? 0) > 0
+                            ? `${t('ccWith')} ${joinNames(resolveCc(row.ccUserIds, users || []), '&')}`
+                            : null)}
+                          locale={locale}
+                          onSort={toggleSort}
+                          sortIcon={sortIcon}
+                          labels={{
+                            pikett: t('pikett'), holders: t('holders'), date: t('date'),
+                            actions: t('actions'), sentBy: t('sentBy'), reassign: t('reassign'),
+                            cancelWeek: t('cancelWeek'), deleteWeek: t('deleteWeek'), deleteDay: t('deleteDay'),
+                            days: (count) => t('daysCount', { count }),
+                            expand: t('showDays'), collapse: t('hideDays'), selectAll: t('selectAllOnPage'),
+                            noHolder: t('noHolder'), replaces: (name) => t('replacesName', { name }),
+                          }}
+                        />
+                      ) : (
                       <table className="w-full">
                         <thead>
                           <tr className="border-b border-slate-200">
@@ -1740,18 +2269,24 @@ const DashboardPage = () => {
                             <th className="text-left text-slate-600 font-medium py-3 px-2">{mode === 'shifts' ? t('shift') : t('pikett')}</th>
                             <th
                               className="text-left text-slate-600 font-medium py-3 px-2 cursor-pointer select-none group"
-                              onClick={() => setSortByDate(prev => prev === 'asc' ? 'desc' : prev === 'desc' ? null : 'asc')}
+                              onClick={() => toggleSort('date')}
                             >
                               <span className="inline-flex items-center gap-1.5 px-2 py-1 -mx-2 -my-1 rounded-md hover:bg-slate-100 transition-colors">
                                 {t('date')}
-                                {sortByDate === 'asc' && <ArrowUp className="w-3.5 h-3.5 text-blue-600" />}
-                                {sortByDate === 'desc' && <ArrowDown className="w-3.5 h-3.5 text-blue-600" />}
-                                {!sortByDate && <ArrowUpDown className="w-3.5 h-3.5 text-slate-300 group-hover:text-slate-500" />}
+                                {sortIcon('date')}
                               </span>
                             </th>
                             <th className="text-left text-slate-600 font-medium py-3 px-2">{t('status')}</th>
                             <th className="text-left text-slate-600 font-medium py-3 px-2">{t('actions')}</th>
-                            <th className="text-left text-slate-600 font-medium py-3 px-2">{t('sentBy')}</th>
+                            <th
+                              className="text-left text-slate-600 font-medium py-3 px-2 cursor-pointer select-none group"
+                              onClick={() => toggleSort('sent')}
+                            >
+                              <span className="inline-flex items-center gap-1.5 px-2 py-1 -mx-2 -my-1 rounded-md hover:bg-slate-100 transition-colors">
+                                {t('sentBy')}
+                                {sortIcon('sent')}
+                              </span>
+                            </th>
                           </tr>
                         </thead>
                         <tbody>
@@ -1840,11 +2375,11 @@ const DashboardPage = () => {
                               </td>
                               <td className="py-4 px-2">
                                 <div className="flex items-center gap-2">
-                                  {assignment.resent ? (
+                                  {!resendableIds.has(assignment.id) ? (assignment.resent && (
                                     <Badge className="bg-orange-100 text-orange-700 border-orange-200 text-xs px-3 py-1.5">
                                       ✓ {t('resent')}
                                     </Badge>
-                                  ) : (
+                                  )) : (
                                     <Button
                                       variant="outline"
                                       size="sm"
@@ -1932,12 +2467,13 @@ const DashboardPage = () => {
                           })}
                         </tbody>
                       </table>
+                      )}
                     </div>
 
                     <div className="flex items-center justify-between mt-6 pt-4 border-t border-slate-200 flex-wrap gap-3">
                       <div className="flex items-center gap-3">
                         <p className="text-sm text-slate-600">
-                          {t('pageOf', { current: currentPage, total: totalPages })} • {t('results', { count: filteredAssignments.length })}
+                          {t('pageOf', { current: currentPage, total: totalPages })} • {t('results', { count: listLength })}
                         </p>
                         <div className="flex items-center gap-2">
                           <label className="text-xs text-slate-500">{t('perPage')}</label>
@@ -2386,14 +2922,87 @@ const DashboardPage = () => {
       }}>
         <DialogContent className="sm:max-w-[900px] max-h-[88vh] flex flex-col">
           <DialogHeader className="flex-shrink-0">
-            <DialogTitle>{t('resendTitle')}</DialogTitle>
+            <DialogTitle>{mode === 'shifts' ? t('resendTitle') : t('reassignTitle')}</DialogTitle>
             <DialogDescription>
-              {t('resendDescription', {
-                shift: (mode === 'shifts' ? resendingAssignment?.shift?.name : resendingAssignment?.pikett?.name) || '',
-                date: resendingAssignment ? new Date(resendingAssignment.date).toLocaleDateString('fr-FR') : ''
-              })}
+              {mode === 'shifts'
+                ? t('resendDescription', {
+                    shift: resendingAssignment?.shift?.name || '',
+                    date: resendingAssignment ? new Date(resendingAssignment.date).toLocaleDateString('fr-FR') : ''
+                  })
+                : t('reassignDescription', { pikett: resendingAssignment?.pikett?.name || '' })}
             </DialogDescription>
           </DialogHeader>
+
+          {mode !== 'shifts' && resendingAssignment && (() => {
+            const clicked = dayOf(resendingAssignment.date);
+            const reachable = pikettWeekPlan.filter(p => p.row || p.heldBy);
+            const reachableCount = (list: typeof pikettWeekPlan) =>
+              list.filter(p => p.row || (includeHeldDays && p.heldBy)).length;
+            const weekCount = reachableCount(reachable);
+            const restCount = reachableCount(reachable.filter(p => p.day >= clicked));
+            const options: Array<{ value: 'day' | 'rest' | 'week'; label: string }> = [
+              { value: 'day', label: t('scopeDay', { date: new Date(`${clicked}T12:00:00Z`).toLocaleDateString(locale, { weekday: 'short', day: '2-digit', month: '2-digit' }) }) },
+              ...(restCount > 1 && restCount < weekCount ? [{ value: 'rest' as const, label: t('scopeRest', { count: restCount }) }] : []),
+              ...(weekCount > 1 ? [{ value: 'week' as const, label: t('scopeWeek', { count: weekCount }) }] : []),
+            ];
+            const covered = resendScopeRows.map(r => dayOf(r.date)).sort();
+            const fmt = (d: string) => new Date(`${d}T12:00:00Z`).toLocaleDateString(locale, { day: '2-digit', month: '2-digit' });
+            // Days someone else holds stay theirs unless the admin ticks them in.
+            const heldElsewhere = resendScope === 'day' ? [] : pikettWeekPlan.filter(p =>
+              p.heldBy && (resendScope === 'week' || p.day >= clicked));
+            return (
+              <div className="flex-shrink-0 mt-3 space-y-2">
+                <div className="inline-flex flex-wrap rounded-lg border border-slate-200 bg-slate-50 p-1 gap-1">
+                  {options.map(o => (
+                    <button
+                      key={o.value}
+                      type="button"
+                      onClick={() => { setResendScope(o.value); setSelectedNewUser(null); }}
+                      aria-pressed={resendScope === o.value}
+                      className={`rounded-md px-3 py-1.5 text-sm transition-colors ${
+                        resendScope === o.value
+                          ? 'bg-white text-blue-700 shadow-sm border border-blue-200'
+                          : 'text-slate-600 hover:bg-white hover:text-slate-800'
+                      }`}
+                    >
+                      {o.label}
+                    </button>
+                  ))}
+                </div>
+                {heldElsewhere.length > 0 && (
+                  <div className="space-y-1">
+                    {!includeHeldDays && (
+                      <p className="text-xs text-amber-700">
+                        {heldElsewhere.map(p => t('scopeHeldBy', {
+                          day: new Date(`${p.day}T12:00:00Z`).toLocaleDateString(locale, { weekday: 'short', day: '2-digit', month: '2-digit' }),
+                          name: `${p.heldBy.user?.firstName} ${p.heldBy.user?.lastName}`,
+                        })).join(' · ')}
+                      </p>
+                    )}
+                    <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={includeHeldDays}
+                        onChange={(e) => { setIncludeHeldDays(e.target.checked); setSelectedNewUser(null); }}
+                        className="h-3.5 w-3.5 accent-blue-600"
+                      />
+                      {t('scopeIncludeHeld', {
+                        days: heldElsewhere.map(p => `${new Date(`${p.day}T12:00:00Z`).toLocaleDateString(locale, { weekday: 'short', day: '2-digit', month: '2-digit' })} (${p.heldBy.user?.firstName} ${p.heldBy.user?.lastName})`).join(', '),
+                      })}
+                    </label>
+                  </div>
+                )}
+                {covered.length > 0 && (
+                  <p className="text-xs text-slate-500">
+                    {t('scopeDays', {
+                      range: covered.length === 1 ? fmt(covered[0]) : `${fmt(covered[0])} → ${fmt(covered[covered.length - 1])}`,
+                      count: covered.length,
+                    })}
+                  </p>
+                )}
+              </div>
+            );
+          })()}
 
           <div className="mt-4 pr-2 flex-1 min-h-0 overflow-y-auto overscroll-contain">
             {checkingAvailability ? (
@@ -2446,6 +3055,11 @@ const DashboardPage = () => {
                                 <p className="text-xs text-slate-500">
                                   {user.team?.name || tCommon('noTeam')} • {user.email}
                                 </p>
+                                {user._partialAbsence && (
+                                  <Badge variant="outline" className="mt-1 text-[11px] bg-yellow-50 border-yellow-300 text-yellow-800 whitespace-normal text-left">
+                                    {user._partialAbsence}
+                                  </Badge>
+                                )}
                               </div>
                             </div>
                             {selectedNewUser === user.id && (
@@ -2584,17 +3198,27 @@ const DashboardPage = () => {
                                     {user.firstName[0]}{user.lastName[0]}
                                   </AvatarFallback>
                                 </Avatar>
-                                <div className="flex-1">
+                                <div className="flex-1 min-w-0">
                                   <p className="font-medium text-slate-800">
                                     {user.firstName} {user.lastName}
+                                    <span className="ml-1.5 text-xs font-normal text-slate-500">{user.team?.name || tCommon('noTeam')}</span>
                                   </p>
-                                  <p className="text-xs text-slate-500">
-                                    {user.team?.name || tCommon('noTeam')}
-                                  </p>
+                                  {/* Reasons under the name, most important first, wrapping:
+                                      nothing runs off the card. */}
+                                  <div className="mt-1 flex flex-wrap gap-1">
+                                    {String(reason).split(' · ').map((r, i) => (
+                                      <Badge
+                                        key={i}
+                                        variant="outline"
+                                        className={`text-[11px] whitespace-normal text-left ${r.startsWith(t('reasonOutOfOffice'))
+                                          ? 'bg-yellow-50 border-yellow-300 text-yellow-800'
+                                          : 'bg-white border-red-300 text-red-700'}`}
+                                      >
+                                        {r}
+                                      </Badge>
+                                    ))}
+                                  </div>
                                 </div>
-                                <Badge variant="outline" className="text-xs bg-white">
-                                  {reason}
-                                </Badge>
                               </div>
                               {selectedNewUser === user.id && (
                                 <CheckCircle className="w-5 h-5 text-blue-600 ml-2" />
@@ -2902,6 +3526,56 @@ const DashboardPage = () => {
               </div>
             );
           })()}
+        </DialogContent>
+      </Dialog>
+
+      {/* Pikett bulk cancel / delete */}
+      <Dialog open={!!pikettBulk} onOpenChange={(open) => { if (!open && !pikettBulkBusy) setPikettBulk(null); }}>
+        <DialogContent className="sm:max-w-[520px]">
+          <DialogHeader>
+            <DialogTitle>
+              {pikettBulk?.kind === 'cancel'
+                ? t('bulkCancelTitle', { count: pikettBulk.rows.filter(r => ['PENDING', 'TENTATIVE', 'ACCEPTED'].includes(r.status)).length })
+                : t('bulkDeleteTitle', { count: pikettBulk?.rows.length || 0 })}
+            </DialogTitle>
+            <DialogDescription>
+              {pikettBulk?.kind === 'cancel' ? t('bulkCancelBody') : t('bulkDeleteBody')}
+            </DialogDescription>
+          </DialogHeader>
+          {pikettBulk && (() => {
+            const byHolder = new Map<string, { name: string; days: string[] }>();
+            for (const r of pikettBulk.rows) {
+              const k = `${r.pikett?.name}|${r.userId}`;
+              if (!byHolder.has(k)) byHolder.set(k, { name: `${r.pikett?.name} · ${r.user?.firstName} ${r.user?.lastName}`, days: [] });
+              byHolder.get(k)!.days.push(dayOf(r.date));
+            }
+            const fmt = (d: string) => new Date(`${d}T12:00:00Z`).toLocaleDateString(locale, { weekday: 'short', day: '2-digit', month: '2-digit' });
+            return (
+              <ul className="max-h-60 overflow-y-auto space-y-2 text-sm">
+                {Array.from(byHolder.values()).map(h => (
+                  <li key={h.name} className="rounded-md border border-slate-200 px-3 py-2">
+                    <p className="font-medium text-slate-800">{h.name}</p>
+                    <p className="text-xs text-slate-500 capitalize">{h.days.sort().map(fmt).join(', ')}</p>
+                  </li>
+                ))}
+              </ul>
+            );
+          })()}
+          <DialogFooter>
+            <Button variant="outline" disabled={pikettBulkBusy} onClick={() => setPikettBulk(null)}>
+              {tCommon('cancel')}
+            </Button>
+            <Button
+              onClick={runPikettBulk}
+              disabled={pikettBulkBusy}
+              className={pikettBulk?.kind === 'cancel' ? 'bg-amber-600 hover:bg-amber-700 text-white' : 'bg-red-600 hover:bg-red-700 text-white'}
+            >
+              {pikettBulkBusy
+                ? <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                : pikettBulk?.kind === 'cancel' ? <XCircle className="w-4 h-4 mr-2" /> : <Trash2 className="w-4 h-4 mr-2" />}
+              {pikettBulk?.kind === 'cancel' ? t('bulkCancel') : t('bulkDelete')}
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 

@@ -881,6 +881,11 @@ const isUserWorkingOnDay = (user: any, date: string, shiftTime?: string, shiftEn
   };
 
   // Stricter filter for piketts (24/7): only real vacations / all-day count.
+  // Every real "out of office", short ones included. Short ones do not block
+  // (a dentist appointment), but the admin must still see them.
+  const isShownOOF = (event: OutlookEvent): boolean =>
+    !isOwnPlanningEvent(event) && (isTrueOOF(event) || event.showAs === 'oof');
+
   const isTrueOOFForPikett = (event: OutlookEvent): boolean => {
     if (isOwnPlanningEvent(event)) return false;
     const subject = (event.subject || '').toLowerCase();
@@ -964,11 +969,16 @@ const isUserWorkingOnDay = (user: any, date: string, shiftTime?: string, shiftEn
   }
 
   const available = conflicts.length === 0;
+  // Absences too short to count, still worth showing next to the name.
+  const shortEvents = oofEvents.filter(event =>
+    involvesUser(event) && !filterOOF(event) && isShownOOF(event) && overlapsWindow(event)
+  );
 
   return {
     available,
     conflictEvents: conflicts,
     coversFullShift,
+    shortEvents,
   };
 };
 
@@ -2354,17 +2364,36 @@ const processShiftAssignments = async () => {
             const anyShiftDowCount = (userId: string): number =>
               (userDowHistory.get(`${userId}|${currentDow}`) || []).length;
 
-            // Sort order: (1) not adjacent, (2) under the weekly cap,
-            // (3) did NOT take this weekday last week, (4) FEWER same-shift-
-            // same-dow this year, (5) FEWER same-dow across all shifts,
-            // (6) not used this week, (7) lower overall load ratio,
-            // (8) lower per-shift ratio, (9) shuffle queue.
+            // Absent for part of the slot, too briefly to be blocked: still a
+            // candidate, but only once nobody fully present is left.
+            const partlyAbsent = new Set<string>(
+              settings.checkCalendars
+                ? availableForThisDate
+                    .filter(u => {
+                      const av = isUserAvailable(u, date, oofEvents, shift);
+                      return !av.available || av.shortEvents.length > 0;
+                    })
+                    .map(u => u.id)
+                : []
+            );
+
+            // Sort order: (1) present for the whole slot, (2) not adjacent,
+            // (3) under the weekly cap, (4) did NOT take this weekday last
+            // week, (5) FEWER same-shift-same-dow this year, (6) FEWER same-dow
+            // across all shifts, (7) not used this week, (8) lower overall load
+            // ratio, (9) lower per-shift ratio, (10) shuffle queue.
             //
             // Day-of-week spread outranks "not used this week" on purpose. On a
             // shift with five members covering five days, everyone is used once
             // a week, so that key alone decides the pick and the same person
             // lands on the same weekday over and over.
             const sortCandidates = (arr: any[]): any[] => arr.slice().sort((a, b) => {
+              // Present for the whole slot first: someone out of office for
+              // part of it ("Medical", 15:30-17:30) only comes once nobody fully
+              // present is left — ahead of fairness, even of a day's rest.
+              const aAbs = partlyAbsent.has(a.id) ? 1 : 0;
+              const bAbs = partlyAbsent.has(b.id) ? 1 : 0;
+              if (aAbs !== bAbs) return aAbs - bAbs;
               const aAdj = isAdjacentAssigned(a.id) ? 1 : 0;
               const bAdj = isAdjacentAssigned(b.id) ? 1 : 0;
               if (aAdj !== bAdj) return aAdj - bAdj;
@@ -2574,9 +2603,14 @@ const processShiftAssignments = async () => {
             const weekKey = getWeekKey(date);
             const weekTotal = (uid: string) => weeklyTotalPerUser[weekKey]?.[uid] || 0;
             const load = (uid: string) => Object.values(userShiftsTracking[uid] || {}).reduce((n: number, v: any) => n + (v as number), 0);
+            const absent = (u: any) => {
+              if (!settings.checkCalendars) return 0;
+              const av = isUserAvailable(u, date, oofEvents, filledShift);
+              return !av.available || av.shortEvents.length > 0 ? 1 : 0;
+            };
             const replacement = (filled.availableUsers || [])
               .filter((u: any) => u.id !== holder.id && !assignedNormalShiftSet.has(`${date}|${u.id}`) && !assignedPikettSet.has(`${date}|${u.id}`))
-              .sort((a: any, b: any) => (weekTotal(a.id) - weekTotal(b.id)) || (load(a.id) - load(b.id)))[0];
+              .sort((a: any, b: any) => (absent(a) - absent(b)) || (weekTotal(a.id) - weekTotal(b.id)) || (load(a.id) - load(b.id)))[0];
             if (!replacement) continue;
 
             // Move the holder: their count leaves the filled shift for the empty one.
@@ -3542,7 +3576,6 @@ useEffect(() => {
     <>
                                       {/* Eligible users */}
                                       <div className="py-2">
-                                        <p className="px-2 text-xs font-semibold text-slate-600 mb-1">{t('available')}</p>
                                         {(() => {
                                         // All shifts/piketts blocking this user today: current preview + DB rows
                                         // (a PENDING/ACCEPTED/TENTATIVE assignment already saved must also block).
@@ -3702,6 +3735,20 @@ useEffect(() => {
                                                 partialOOFEvents = availability.conflictEvents || [];
                                               }
                                             }
+                                            if (availability.shortEvents.length > 0) {
+                                              partialOOFEvents = [...(partialOOFEvents || []), ...availability.shortEvents];
+                                            }
+                                          }
+                                          // A partial absence is shown whatever group the person lands in:
+                                          // next to the name when free, among the reasons otherwise.
+                                          if (!hasFullOOF && partialOOFEvents && partialOOFEvents.length > 0) {
+                                            const hm = (d: Date) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+                                            const when = partialOOFEvents.map(e => {
+                                              const st = new Date(e.start.dateTime);
+                                              const en = e.isAllDay ? new Date(new Date(e.end.dateTime).getTime() - 1000) : new Date(e.end.dateTime);
+                                              return `${hm(st)}-${hm(en)}`;
+                                            }).join(', ');
+                                            addReason(user.id, `${t('reasonOutOfOffice')} ${when}`);
                                           }
 
                                           // 3. Check if not working this day
@@ -3906,9 +3953,16 @@ useEffect(() => {
                                             }
                                           }
 
+                                          // A refusal that day is a constraint of its own: whoever said no
+                                          // to a slot today is not "available", even for another one.
+                                          for (const n of refusedShiftNames) addReason(user.id, t('refusedShiftToday', { shift: n }));
+
                                           // 6. If no constraint at all, user is truly available
-                                          if (!hasFullOOF && !notWorkingToday && !hasConsecutiveShift && !hasMaxLoadHit && !onPikettThisWeek && !restWeeksViolated && !draftPikett && !draftSameDay && otherShifts.length === 0) {
+                                          const otherwiseFree = !hasFullOOF && !notWorkingToday && !hasConsecutiveShift && !hasMaxLoadHit && !onPikettThisWeek && !restWeeksViolated && !draftPikett && !draftSameDay && otherShifts.length === 0;
+                                          if (otherwiseFree && refusedShiftNames.length === 0) {
                                             available.push({ user, partialOOF: partialOOFEvents, refusedShiftNames });
+                                          } else if (otherwiseFree && !usersWithConsecutiveShifts.find(u => u.user.id === user.id)) {
+                                            usersWithConsecutiveShifts.push({ user, reason: t('refusedShiftToday', { shift: refusedShiftNames[0] }), conflictEvents: [] });
                                           }
                                         }
 
@@ -3921,12 +3975,17 @@ useEffect(() => {
 
                                         return (
                                           <>
+                                            {/* The heading only when someone is listed under it: an empty
+                                                "Available" read as if the next group belonged to it. */}
+                                            {available.length > 0
+                                              ? <p className="px-2 text-xs font-semibold text-slate-600 mb-1">{t('available')}</p>
+                                              : <p className="px-2 text-xs text-slate-400 mb-1">{t('noUsersAvailable')}</p>}
                                             {/* Available users */}
                                             {available.map(({ user, partialOOF, refusedShiftNames }: any) => {
                                               const fmtHM = (d: Date) =>
                                                 `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
                                               const partialEvents = (partialOOF || []) as OutlookEvent[];
-                                              const partialOOFOnly = partialEvents.filter(e => isTrueOOF(e));
+                                              const partialOOFOnly = partialEvents.filter(e => isShownOOF(e));
                                               const oofText = partialOOFOnly.length > 0
                                                 ? partialOOFOnly.map(e => {
                                                     const s = new Date(e.start.dateTime);
@@ -4026,13 +4085,16 @@ useEffect(() => {
                                                   </p>
                                                 </div>
                                                 {currentlyUnavailable.map(item => {
-                                                  // Show ALL accumulated reasons instead of only the first
+                                                  // Every reason, in the order the checks ran — which is their
+                                                  // weight: absence first, then days off, piketts, drafts,
+                                                  // consecutive days, load. Under the name, wrapping, so three
+                                                  // reasons stay as readable as one.
                                                   const allReasons = userExtraReasons.get(item.user.id) || [item.reason];
                                                   const uniqueReasons = Array.from(new Set(allReasons));
                                                   return (
-                                                    <SelectItem key={`unavailable-${item.user.id}`} value={item.user.id} className="min-w-max">
-                                                      <div className="flex items-center justify-between gap-3 w-full min-w-[400px]">
-                                                        <div className="flex items-center gap-2 flex-shrink-0">
+                                                    <SelectItem key={`unavailable-${item.user.id}`} value={item.user.id} className="w-full">
+                                                      <div className="flex flex-col gap-0.5 w-full min-w-[260px] max-w-[380px] py-0.5">
+                                                        <div className="flex items-center gap-2">
                                                           <Avatar className="w-6 h-6 flex-shrink-0">
                                                             <AvatarFallback className="text-xs">
                                                               {item.user.firstName?.[0]}{item.user.lastName?.[0]}
@@ -4040,9 +4102,15 @@ useEffect(() => {
                                                           </Avatar>
                                                           <span className="whitespace-nowrap">{item.user.firstName} {item.user.lastName}</span>
                                                         </div>
-                                                        <div className="flex flex-wrap gap-1 justify-end">
+                                                        <div className="pl-8 flex flex-wrap gap-1">
                                                           {uniqueReasons.map((r, i) => (
-                                                            <Badge key={i} variant="outline" className="text-xs bg-red-50 border-red-200 whitespace-nowrap">
+                                                            <Badge
+                                                              key={i}
+                                                              variant="outline"
+                                                              className={`text-[11px] whitespace-normal text-left ${r.startsWith(t('reasonOutOfOffice'))
+                                                                ? 'bg-yellow-50 border-yellow-300 text-yellow-800'
+                                                                : 'bg-red-50 border-red-300 text-red-700'}`}
+                                                            >
                                                               {r}
                                                             </Badge>
                                                           ))}
@@ -5132,7 +5200,7 @@ useEffect(() => {
                           return days;
                         };
                         outOfOfficeEvents
-                          .filter((e: OutlookEvent) => isTrueOOF(e))
+                          .filter((e: OutlookEvent) => isShownOOF(e))
                           .forEach((event: OutlookEvent) => {
                             const eventStart = new Date(event.start.dateTime);
                             const eventEnd = new Date(event.end.dateTime);
@@ -5220,7 +5288,7 @@ useEffect(() => {
                         };
 
                         outOfOfficeEvents
-                          .filter((e: OutlookEvent) => isTrueOOF(e))
+                          .filter((e: OutlookEvent) => isShownOOF(e))
                           .forEach((event: OutlookEvent) => {
                             const eventStart = new Date(event.start.dateTime);
                             const eventEnd = new Date(event.end.dateTime);
@@ -5656,6 +5724,27 @@ useEffect(() => {
                                                 {t('assignedManually')} ({assignment.overrideReason})
                                               </Badge>
                                             )}
+                                            {(() => {
+                                              // An absence during the slot that did not block the pick:
+                                              // too short or covering less than half of it.
+                                              const holder = assignment.assignedUsers[0];
+                                              if (!holder) return null;
+                                              const av = isUserAvailable(holder, assignment.date, outOfOfficeEvents, assignment.shift, assignment.isPikett);
+                                              const evs = [...av.conflictEvents, ...av.shortEvents];
+                                              if (evs.length === 0) return null;
+                                              const hm = (d: Date) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+                                              const text = evs.map(e => {
+                                                const st = new Date(e.start.dateTime);
+                                                const en = e.isAllDay ? new Date(new Date(e.end.dateTime).getTime() - 1000) : new Date(e.end.dateTime);
+                                                return `${hm(st)}-${hm(en)}`;
+                                              }).join(', ');
+                                              return (
+                                                <Badge className="text-xs mt-2 ml-1.5 bg-yellow-50 text-yellow-800 border border-yellow-300 inline-flex items-center gap-1">
+                                                  <AlertCircle className="w-3 h-3 flex-shrink-0" />
+                                                  {t('reasonOutOfOffice')} {text}
+                                                </Badge>
+                                              );
+                                            })()}
                                             {(() => {
                                               const status = getDateShiftStatus(assignment.date, assignment.shiftId, assignment.assignedUsers[0]?.id);
                                               const cfg: Record<string, { bg: string; icon: React.ReactNode; label: string }> = {

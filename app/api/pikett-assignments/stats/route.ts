@@ -74,9 +74,12 @@ export async function GET(request: NextRequest) {
         .map(a => (a as any).resentFromId)
         .filter((v): v is string => !!v)
     );
-    const resent = assignments.filter(a => (a as any).resent === true).length;
+    // Every resend leaves resentAt, including one to the same person, which
+    // updates its row instead of adding one.
+    const resent = assignments.filter(a => (a as any).resent === true || !!(a as any).resentAt).length;
     const refusedRows = assignments.filter(a => a.status === 'REFUSED');
-    const refusedNotResent = refusedRows.filter(a => !resentSourceIds.has(a.id)).length;
+    // A split flags the refusals it covered (resent, no successor row).
+    const refusedNotResent = refusedRows.filter(a => !resentSourceIds.has(a.id) && !(a as any).resent).length;
 
     const userStats: any = {};
     assignments.forEach(assignment => {

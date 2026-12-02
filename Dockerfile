@@ -67,13 +67,13 @@ COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 # Prisma CLI for migrations + config (needs full node_modules for transitive deps)
 COPY --from=builder /app/prisma ./prisma
 COPY --from=builder /app/prisma.config.ts ./prisma.config.ts
-COPY --from=builder /app/node_modules ./node_modules
+# Owned by nextjs straight away: a separate chown -R rewrote every file and
+# cost minutes per build.
+COPY --from=builder --chown=nextjs:nodejs /app/node_modules ./node_modules
 
 # i18n files (next-intl)
 COPY --from=builder /app/messages ./messages
 COPY --from=builder /app/i18n ./i18n
-
-RUN chown -R nextjs:nodejs /app/node_modules
 
 RUN mkdir -p /app/backups && chown nextjs:nodejs /app/backups
 
