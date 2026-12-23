@@ -19,7 +19,7 @@ version of the `Dockerfile` (`FROM node:24-alpine`) so local builds match the co
 Development machine (Windows, PowerShell):
 
 ```powershell
-winget install --id OpenJS.NodeJS.LTS -e --version 24.22.1   # Node.js 24 + npm + npx
+winget install --id OpenJS.NodeJS.LTS -e --version 24.24.0   # Node.js 24 + npm + npx
 winget install --id Git.Git -e
 winget install --id Docker.DockerDesktop -e
 ```
